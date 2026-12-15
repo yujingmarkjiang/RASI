@@ -78,8 +78,8 @@ def make_factory(config: ModelConfig, queries: tuple[Query, ...], real: tuple[Tr
     if config.kind == "linear":
         from .linear import LinearWorldModel
         return lambda seed: LinearWorldModel(config, schema, seed)
-    from .gru import GRUWorldModel
-    return lambda seed: GRUWorldModel(config, schema, seed)
+    from .gru import SequenceWorldModel
+    return lambda seed: SequenceWorldModel(config, schema, seed)
 
 
 def load_model(state: dict[str, Any], device: str | None = None) -> WorldModel:
@@ -87,7 +87,7 @@ def load_model(state: dict[str, Any], device: str | None = None) -> WorldModel:
     if state.get("type") == "linear":
         from .linear import LinearWorldModel
         return LinearWorldModel.from_state(state)
-    if state.get("type") == "gru":
-        from .gru import GRUWorldModel
-        return GRUWorldModel.from_state(state, device=device)
+    if state.get("type") in {"gru", "lstm", "transformer"}:
+        from .gru import SequenceWorldModel
+        return SequenceWorldModel.from_state(state, device=device)
     raise ValueError("Unrecognised checkpoint model type; external adapters need an explicit application loader")

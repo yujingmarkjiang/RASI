@@ -95,8 +95,8 @@ def system_report(config: RASIConfig | None = None) -> dict[str, Any]:
     }
     if config is not None:
         issues: list[str] = []
-        if config.model.kind == "gru" and not torch_info["installed"]:
-            issues.append("GRU selected but PyTorch is not installed; install the neural extra.")
+        if config.model.kind != "linear" and not torch_info["installed"]:
+            issues.append("Neural model selected but PyTorch is not installed; install the neural extra.")
         if config.model.device.startswith("cuda"):
             if not torch_info["cuda_available"]:
                 issues.append(f"Config requests {config.model.device}, but CUDA is not available to PyTorch.")
@@ -206,7 +206,7 @@ def _toy_data() -> tuple[tuple[Trajectory, ...], tuple[Contrast, ...], tuple[Tra
 def model_smoke(config: ModelConfig, epochs: int = 3) -> dict[str, Any]:
     real, contrasts, validation, queries = _toy_data()
     effective = config
-    if config.kind == "gru":
+    if config.kind != "linear":
         effective = replace(config, epochs=max(1, min(config.epochs, epochs)), early_stopping_patience=max(1, min(config.early_stopping_patience, 2)))
     schema = FeatureSchema.build(queries, real)
     factory = make_factory(effective, queries, real)
@@ -215,7 +215,7 @@ def model_smoke(config: ModelConfig, epochs: int = 3) -> dict[str, Any]:
     model.fit(FitRequest(real, contrasts, 1.0, validation))
     pred = model.predict(queries[0])
     state = model.state_dict()
-    restored = load_model(state, device=effective.device if effective.kind == "gru" else None)
+    restored = load_model(state, device=effective.device if effective.kind != "linear" else None)
     restored_pred = restored.predict(queries[0])
     elapsed = time.perf_counter() - started
     if pred.shape != (3,) or not np.all(np.isfinite(pred)):

@@ -1,6 +1,6 @@
 # Configuration reference
 
-RASI configuration is strict JSON. Unknown keys are rejected, device selection is explicit, and manuscript-fixed constants such as the three-standard-error verifier and ten-rejection stopping rule cannot be changed through configuration.
+RASI configuration is strict JSON. Unknown keys are rejected, device selection is explicit, and fixed constants such as the three-standard-error verifier and ten-rejection stopping rule cannot be changed through configuration.
 
 ## Creating and validating a config
 
@@ -10,7 +10,7 @@ rasi show-config --config my-rasi.json
 rasi doctor --config my-rasi.json --strict
 ```
 
-Available presets are `linear-cpu`, `linear-native`, `gru-cpu`, and `gru-cuda`. The files in `configs/` are equivalent editable examples.
+Available presets are `linear-cpu`, `linear-native`, and the `gru`, `lstm` and `transformer` families with a `-cpu` or `-cuda` suffix. Transformer hidden widths must be divisible by four. The two causal attention layers process each generated prefix again, so long trajectories can be expensive.
 
 ## Top-level fields
 
@@ -21,26 +21,26 @@ Available presets are `linear-cpu`, `linear-native`, `gru-cpu`, and `gru-cuda`. 
 | `seed` | Master deterministic seed used by the controller. |
 | `regime` | `replacement` keeps only the latest accepted synthetic proposal set; `accumulation` retains accepted synthetic data across rounds. |
 | `synthetic_weight` | Base weight applied to verified retrieved trajectories; allocation multiplicity is applied separately. |
-| `rejection_patience` | Fixed to 10 by the manuscript-aligned implementation. |
+| `rejection_patience` | Fixed to 10. |
 | `verifier_z` | Fixed to 3.0 for the three-anchor-standard-error verifier. |
 
 ## `model`
 
 | Field | Meaning |
 |---|---|
-| `kind` | `linear` or `gru`. |
+| `kind` | `linear`, `gru`, `lstm` or `transformer`. |
 | `backend` | Linear only: `numpy` or optional `native`. |
 | `device` | `cpu` or an explicit PyTorch device such as `cuda:0`; linear models are CPU-only. |
 | `ridge` | Linear ridge penalty. |
-| `hidden_size` | GRU hidden width. |
-| `embedding_size` | GRU subject/treatment embedding width. |
-| `epochs` | Maximum GRU training epochs per fit. |
-| `batch_size` | GRU microbatch size. |
+| `hidden_size` | Neural hidden width. |
+| `embedding_size` | Neural subject/treatment embedding width. |
+| `epochs` | Maximum Neural training epochs per fit. |
+| `batch_size` | Neural microbatch size. |
 | `learning_rate` | AdamW learning rate. |
 | `weight_decay` | AdamW weight decay. |
 | `early_stopping_patience` | Visible-validation early-stopping patience. |
 
-The GRU requires visible factual validation trajectories and never substitutes the reserved audit set for early stopping.
+The Neural requires visible factual validation trajectories and never substitutes the reserved audit set for early stopping.
 
 ## `selection`
 
@@ -53,8 +53,9 @@ The GRU requires visible factual validation trajectories and never substitutes t
 | `size` | Number of independent audit units per audit evaluation. |
 | `mode` | `rotated`, `fixed`, or `held_out`. |
 | `allow_reuse` | Whether audit units may be reused across rounds when the selected mode permits it. |
-| `margin` | `standard_error` for the main-method acceptance rule or `fixed` for a predeclared epsilon. |
-| `epsilon` | Fixed improvement margin when `margin="fixed"`. |
+| `margin` | `paired_bootstrap` (default), `standard_error` (legacy candidate SE), or `fixed` (predeclared epsilon). |
+| `bootstrap_replicates` | Participant draws repeated 2,000 times by default. Minimum 2. |
+| `epsilon` | Zero for paired bootstrap, fixed margin for fixed mode, minimum margin for legacy mode. |
 | `delta` | Failure probability used only for the optional conditional bound. |
 | `sigma_c` | Externally justified contrast bound/scale for the conditional certificate; never fitted from audit residuals. |
 | `require_certificate` | Enforce the stronger Supplementary Note 16 preconditions. |

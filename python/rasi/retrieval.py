@@ -2,10 +2,37 @@
 from __future__ import annotations
 from dataclasses import dataclass, replace
 from collections import Counter
-from typing import Any
 import numpy as np
-from .data import Query, Trajectory, Target, TrainingView, target_prediction
+from .data import Contrast, Query, Trajectory, Target, TrainingView, target_prediction
 from .models.base import FitRequest, ModelFactory, WorldModel
+
+
+def fitting_references(view: TrainingView) -> tuple[Contrast, ...]:
+    """Note 19. Keep external benchmarks at the declared population level.
+
+    Crossover anchors summarise visible pairs already present in the loss.
+    Never expand a trial mean into individual treatment-effect labels.
+    """
+    pairs = list(view.contrasts)
+    ids = {c.id for c in pairs}
+    for anchor in view.anchors:
+        if anchor.provenance not in {"randomised_trial", "negative_control"}:
+            continue
+        if anchor.provenance == "negative_control" and any(anchor.values):
+            raise ValueError("A negative-control fitting reference must be zero")
+        if (anchor.comparator is None) != (view.representation == "contrast"):
+            raise ValueError("Anchor comparator does not match training representation")
+        key = "reference:" + anchor.id
+        if key in ids:
+            raise ValueError(f"Duplicate fitting reference {key}")
+        ids.add(key)
+        pairs.append(Contrast(
+            id=key, active=tuple(t.active for t in anchor.population),
+            comparator=tuple(t.comparator for t in anchor.population if t.comparator),
+            values=anchor.values, unit_id=key, provenance=anchor.provenance,
+            scope=anchor.scope, standard_errors=anchor.standard_errors,
+        ))
+    return tuple(pairs)
 
 
 @dataclass(frozen=True)
@@ -22,16 +49,20 @@ def allocate(factory: ModelFactory, view: TrainingView, current_data: tuple[Traj
         return Allocation((), (), (), 0)
     subjects = sorted({o.query.subject for o in current_data})
     real_subjects = {o.query.subject for o in view.real}
+    references = fitting_references(view)
+    # Bootstrap members need positive mass for both factual and penalty terms.
+    has_stratum = any(c.scope == "stratum" for c in references)
+    paired_subjects = {c.active[0].subject for c in references}
     predictions = []
     for _ in range(5):
         # Cluster bootstrap supplies independent fits even for deterministic
         # linear models. Neural fits also use independent initialisation seeds.
         while True:
             weights = dict(Counter(rng.choice(subjects, size=len(subjects), replace=True).tolist()))
-            if real_subjects & weights.keys():
+            if real_subjects & weights.keys() and (has_stratum or paired_subjects & weights.keys()):
                 break
         member = factory(int(rng.integers(0, 2**31 - 1)))
-        member.fit(FitRequest(current_data, view.contrasts, lam, view.validation, weights))
+        member.fit(FitRequest(current_data, references, lam, view.validation, weights))
         predictions.append([target_prediction(member, t) for t in view.targets])
     variance = np.asarray([np.var(np.stack([member[j] for member in predictions]), axis=0, ddof=1).mean()
                            for j in range(len(view.targets))], dtype=float)
@@ -117,9 +148,12 @@ def retrieve(model: WorldModel, view: TrainingView, allocation: Allocation, k: i
 def verify(model: WorldModel, view: TrainingView, proposals: tuple[Proposal, ...], z: float = 3.0) -> tuple[tuple[Proposal, ...], dict[str, int]]:
     pending = {p.target.active.id: p for p in proposals}
     reasons = {"missing_anchor": 0, "anchor_inconsistent": 0}
-    covered = {t.active.id for a in view.anchors for t in a.population}
+    # A shared active arm alone does not identify the requested contrast.
+    covered = {(t.active.id, t.comparator.id if t.comparator else None)
+               for a in view.anchors for t in a.population}
     for qid in list(pending):
-        if qid not in covered:
+        comparator = pending[qid].target.comparator
+        if (qid, comparator.id if comparator else None) not in covered:
             reasons["missing_anchor"] += pending.pop(qid).allocated
     # Population anchors are checked on their defined population, not on one
     # patient's outcome and not on a rollout-count-weighted mean. Failing groups
@@ -127,14 +161,19 @@ def verify(model: WorldModel, view: TrainingView, proposals: tuple[Proposal, ...
     while pending:
         remove: set[str] = set()
         for anchor in view.anchors:
-            affected = {t.active.id for t in anchor.population} & pending.keys()
+            # If both arms are proposed, check their joint implied contrast.
+            affected = {q.id for t in anchor.population for q in (t.active, t.comparator)
+                        if q is not None and q.id in pending}
             if not affected:
                 continue
             contrasts = []
             for t in anchor.population:
                 p = pending.get(t.active.id)
                 active = np.asarray(p.trajectory.values) if p else model.predict(t.active)
-                comparator = model.predict(t.comparator) if t.comparator else np.zeros_like(active)
+                comparator = np.zeros_like(active)
+                if t.comparator:
+                    other = pending.get(t.comparator.id)
+                    comparator = np.asarray(other.trajectory.values) if other else model.predict(t.comparator)
                 contrasts.append(active - comparator)
             implied = np.mean(contrasts, axis=0)
             deviation = np.abs(implied - anchor.values)

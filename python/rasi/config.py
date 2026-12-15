@@ -25,10 +25,14 @@ class ModelConfig:
     device: str = "cpu"
 
     def __post_init__(self) -> None:
-        if self.kind not in {"linear", "gru"}:
-            raise ValueError("Built-in models are 'linear' and 'gru'; register other adapters explicitly in Python")
+        if self.kind not in {"linear", "gru", "lstm", "transformer"}:
+            raise ValueError("Expected linear, gru, lstm or transformer")
         if self.backend not in {"numpy", "native"}:
             raise ValueError("linear backend must be numpy or native")
+        if self.kind != "linear" and self.backend == "native":
+            raise ValueError("The native solver is available only for linear models")
+        if self.kind == "transformer" and self.hidden_size % 4:
+            raise ValueError("Transformer hidden_size must be divisible by four")
         _finite(self.ridge, "ridge")
         _finite(self.learning_rate, "learning_rate", strict=True)
         _finite(self.weight_decay, "weight_decay")
@@ -44,12 +48,13 @@ class AuditConfig:
     size: int = 8                    # independent units, not correlated time points
     mode: str = "rotated"           # rotated, fixed, held_out
     allow_reuse: bool = True
-    margin: str = "standard_error"  # main Methods; fixed = Supplementary Note 16
+    margin: str = "paired_bootstrap"  # standard_error preserves the legacy gate
     epsilon: float = 0.0
     delta: float = 0.05
     sigma_c: float | None = None     # externally justified bound, never a fitted residual SD
     require_certificate: bool = False
     independent_units_asserted: bool = False
+    bootstrap_replicates: int = 2000
 
     def __post_init__(self) -> None:
         if not isinstance(self.size, int) or isinstance(self.size, bool) or self.size < 2:
@@ -61,8 +66,12 @@ class AuditConfig:
                 raise ValueError(f"audit.{name} must be a JSON boolean")
         if self.mode == "fixed" and not self.allow_reuse:
             raise ValueError("A fixed audit is reused by definition; choose rotated for non-reused subsets")
-        if self.margin not in {"standard_error", "fixed"}:
-            raise ValueError("audit.margin must be standard_error or fixed")
+        if self.margin not in {"paired_bootstrap", "standard_error", "fixed"}:
+            raise ValueError("audit.margin must be paired_bootstrap, standard_error or fixed")
+        if type(self.bootstrap_replicates) is not int or self.bootstrap_replicates < 2:
+            raise ValueError("audit.bootstrap_replicates must be an integer >= 2")
+        if self.margin == "paired_bootstrap" and self.epsilon != 0:
+            raise ValueError("The paired bootstrap rule uses exactly one SE. Set audit.epsilon to zero.")
         _finite(self.epsilon, "epsilon")
         if not 0 < self.delta < 1:
             raise ValueError("delta must lie strictly between zero and one")
@@ -79,7 +88,7 @@ class AuditConfig:
 class SelectionConfig:
     folds: int = 5
     lambda_grid: tuple[float, ...] = (0.3, 1.0, 3.0)
-    k_grid: tuple[int, ...] = (1, 3, 5, 8)
+    k_grid: tuple[int, ...] = (1, 5, 25)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "lambda_grid", tuple(self.lambda_grid))
@@ -146,6 +155,9 @@ def preset_config(name: str) -> RASIConfig:
         "gru-cpu": RASIConfig(rounds=10, model=ModelConfig(kind="gru", device="cpu")),
         "gru-cuda": RASIConfig(rounds=10, model=ModelConfig(kind="gru", device="cuda:0")),
     }
+    for kind in ("lstm", "transformer"):
+        for suffix, device in (("cpu", "cpu"), ("cuda", "cuda:0")):
+            presets[f"{kind}-{suffix}"] = RASIConfig(rounds=10, model=ModelConfig(kind=kind, device=device))
     try:
         return presets[name]
     except KeyError as exc:

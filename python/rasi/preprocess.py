@@ -161,7 +161,7 @@ def prepare_contrasts(path: str | Path, audit_subjects: int = 12, validation_sub
                      {"source": str(Path(path).name), "input_kind": "precomputed_placebo_corrected_contrasts",
                       "factual_outcomes_available": False, "reference": "algebraic zero in contrast coordinates, not a fabricated placebo outcome",
                       "measurement_floor": None, "measurement_floor_reason": "Replicate ECG measurements were not supplied",
-                      "evidence_status": "Crossover provenance is supplied by the manuscript, not independently verified by this importer"})
+                      "evidence_status": "Crossover provenance is declared by the data provider, not independently verified by this importer"})
 
 
 def prepare_qt(path: str | Path, placebo: str = "Placebo", audit_subjects: int = 12,

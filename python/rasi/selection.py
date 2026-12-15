@@ -8,7 +8,7 @@ import numpy as np
 from .config import RASIConfig
 from .data import TrainingView, contrast_prediction, schema_queries
 from .models import FitRequest, make_factory
-from .retrieval import nearest_mean
+from .retrieval import fitting_references, nearest_mean
 
 
 @dataclass(frozen=True)
@@ -30,7 +30,7 @@ class Selection:
 
 
 def training_digest(view: TrainingView) -> str:
-    body = {"real": [asdict(x) for x in view.real], "contrasts": [asdict(x) for x in view.contrasts]}
+    body = asdict(view)
     return hashlib.sha256(json.dumps(body, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
@@ -48,19 +48,21 @@ def select(view: TrainingView, config: RASIConfig) -> Selection:
     k_errors = {k: [] for k in config.selection.k_grid}
     fold_records = []
     queries = schema_queries(view)
+    references = fitting_references(view)
     for fold in range(nfolds):
         held_units = set(units[fold::nfolds])
         held_subjects = set().union(*(groups[u] for u in held_units))
         real = tuple(o for o in view.real if o.query.subject not in held_subjects)
-        pairs = tuple(c for c in view.contrasts if not any(q.subject in held_subjects for q in c.queries))
+        pairs = tuple(c for c in references if not any(q.subject in held_subjects for q in c.queries))
         held = tuple(c for c in view.contrasts if c.unit_id in held_units)
         if not real or not pairs or not held:
             raise ValueError("CV folds have no training support; provide more disjoint visible units or frozen settings")
+        validation = tuple(o for o in view.validation if o.query.subject not in held_subjects)
         factory = make_factory(config.model, queries, real)
         models = {}
         for lam in config.selection.lambda_grid:
             model = factory(config.seed + 1009 * (fold + 1))
-            model.fit(FitRequest(real, pairs, lam, view.validation))
+            model.fit(FitRequest(real, pairs, lam, validation))
             models[lam] = model
             for c in held:
                 lambda_errors[lam].extend(np.abs(contrast_prediction(model, c) - c.values).tolist())

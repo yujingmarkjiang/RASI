@@ -15,7 +15,7 @@ from .audit import AuditGate, AuditExhausted
 from .config import RASIConfig
 from .data import Problem, TrainingView, Trajectory, factual_mae, schema_queries
 from .models import FitRequest, WorldModel, ModelFactory, make_factory, load_model
-from .retrieval import allocate, retrieve, verify
+from .retrieval import allocate, fitting_references, retrieve, verify
 from .selection import Selection, select, training_digest
 from .storage import RunStore, atomic_json, atomic_jsonlines, checkpoint, read_checkpoint, digest
 
@@ -54,6 +54,9 @@ class RASI:
     def run(self, directory: str | Path, resume: bool = False,
             progress: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
         cfg, view = self.config, self.problem.training
+        references = fitting_references(view)
+        if self.selection is not None and self.selection.training_sha256 != training_digest(view):
+            raise ValueError("Frozen selection does not match this training view")
         gate_seed = int(np.random.SeedSequence([cfg.seed, 7717]).generate_state(1)[0])
         gate = AuditGate(self.problem.audit, cfg.audit, cfg.rounds, gate_seed)
         rng = np.random.default_rng(np.random.SeedSequence([cfg.seed, 9811]))
@@ -103,6 +106,8 @@ class RASI:
                         "stop_reason": stop_reason, "dataset_sha256": self.dataset_sha,
                         "representation": view.representation, "selection": chosen.to_dict(),
                         "config": cfg.to_dict(), "guarantee": gate.certificate_summary(),
+                        "recorded_contrasts": len(view.contrasts),
+                        "additional_fitting_references": len(references) - len(view.contrasts),
                         "deployment_rule": "last accepted model; no best-of-full-pool selection",
                         "factual_metric": "outcome MAE" if view.representation == "outcome" else "unavailable: input contains contrasts only"}
 
@@ -130,11 +135,18 @@ class RASI:
                     budget = allocate(self.factory, view, existing_data, chosen.contrast_weight, cfg.rollouts_per_arm, rng)
                     raw, retrieval_skips = retrieve(current, view, budget, chosen.neighbours, cfg.synthetic_weight)
                     verified, verifier_skips = verify(current, view, raw, cfg.verifier_z)
+                    kept = {p.target.id for p in verified}
                     event: dict[str, Any] = {"round": round_index, "allocated_rollouts": budget.total_budget,
                         "retrieved_rollouts": sum(p.allocated for p in raw), "verified_rollouts": sum(p.allocated for p in verified),
                         "retrieval_skips": retrieval_skips, "verifier_skips": verifier_skips,
-                        "allocation": [{"target_sha256": digest(t.id), "count": n, "disagreement": v}
-                                       for t, n, v in zip(view.targets, budget.counts, budget.disagreement)],
+                        "allocation": [{"target_sha256": digest(t.id), "count": n, "disagreement": v,
+                                        "probability": prob}
+                                       for t, n, v, prob in zip(view.targets, budget.counts,
+                                                                budget.disagreement, budget.probabilities)],
+                        "retrieval": [{"target_sha256": digest(p.target.id),
+                                       "donor_set_sha256": digest(sorted(p.trajectory.donors)),
+                                       "donor_count": len(p.trajectory.donors),
+                                       "verified": p.target.id in kept} for p in raw],
                         "accepted": False, "audit": None}
                     if not verified:
                         event["reason"] = "no_anchor_consistent_real_rollouts"
@@ -148,7 +160,7 @@ class RASI:
                             # Neural proposals fine-tune a private incumbent
                             # snapshot. Linear fit() still solves from scratch.
                             candidate = current.fork(fit_seed)
-                            candidate.fit(FitRequest(observations, view.contrasts, chosen.contrast_weight, view.validation))
+                            candidate.fit(FitRequest(observations, references, chosen.contrast_weight, view.validation))
                         else:
                             context = ProposalContext(view, observations, chosen, round_index, fit_seed)
                             # Never hand a callback the live incumbent object.

@@ -1,7 +1,7 @@
 """Reserved contrast auditing and the conditional Supplementary Note-16 bound.
 
-The main-text gate uses the candidate audit MAE's standard error. The paired
-improvement SE is also reported, but is not silently substituted for that rule.
+The default gate uses a participant bootstrap of paired MAE differences.
+The older candidate-SE gate remains available as standard_error.
 A standard-error gate is not advertised as a high-probability guarantee.
 """
 from __future__ import annotations
@@ -37,9 +37,26 @@ class Decision:
     uncertainty_penalty: float | None
     conditional_certificate: bool
     certified_step: float | None
+    release_rule: str
+    bootstrap_replicates: int
+    bootstrap_seed: int | None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {**asdict(self), "candidate_minus_incumbent_mae":
+                None if self.improvement is None else -self.improvement}
+
+
+def paired_bootstrap_se(gain: np.ndarray, sizes: np.ndarray, replicates: int, seed: int) -> float:
+    """Resample participant totals with multiplicity and recompute the MAE denominator."""
+    rng = np.random.default_rng(seed)
+    n = len(gain)
+    batch = max(1, 262144 // n)
+    means = np.empty(replicates)
+    for start in range(0, replicates, batch):
+        out = means[start:start + batch]
+        indices = rng.integers(n, size=(len(out), n))
+        out[:] = gain[indices].sum(axis=1) / sizes[indices].sum(axis=1)
+    return float(np.std(means, ddof=1))
 
 
 class AuditGate:
@@ -56,6 +73,7 @@ class AuditGate:
         self._sizes = {u: sum(len(c.values) for c in cs) for u, cs in self._pairs.items()}
         if config.require_certificate and len(set(self._sizes.values())) != 1:
             raise ValueError("The unweighted Note-16 formula requires equally weighted independent audit units; use empirical cluster SE for unequal units")
+        self._seed = seed
         self._rng = np.random.default_rng(seed)
         self._uses = {u: 0 for u in self._units}
         self._fixed: list[str] | None = None
@@ -114,16 +132,29 @@ class AuditGate:
             after = self._errors(candidate, chosen)
         except (ValueError, FloatingPointError, RuntimeError):
             return Decision(False, "invalid_candidate_prediction", before_mean, None, None, None, None,
-                            self.config.epsilon, n, pair_count, subset_hash, reuse, penalty, False, None)
+                            self.config.epsilon, n, pair_count, subset_hash, reuse, penalty, False, None,
+                            self.config.margin, 0, None)
         gain = before - after
         after_mean = float(after.sum() / mass)
         improvement = float(gain.sum() / mass)
         # Observation-weighted MAE (main Methods), with a cluster-robust ratio
         # standard error; correlated time points do not inflate sample size.
         se = float(math.sqrt(n / (n - 1) * np.sum((after - after_mean * sizes) ** 2)) / mass)
-        gain_se = float(math.sqrt(n / (n - 1) * np.sum((gain - improvement * sizes) ** 2)) / mass)
-        margin = max(self.config.epsilon, se) if self.config.margin == "standard_error" else self.config.epsilon
-        accepted = improvement > margin if self.config.margin == "standard_error" else improvement >= margin
+        rule = self.config.margin
+        replicates, bootstrap_seed = 0, None
+        if rule == "paired_bootstrap":
+            # Key by evaluation so resume and changes to replicate count cannot
+            # perturb the independent stream that draws reserved participants.
+            replicates = self.config.bootstrap_replicates
+            stream = np.random.SeedSequence([self._seed, 42, self._evaluations])
+            bootstrap_seed = int(stream.generate_state(1)[0])
+            gain_se = paired_bootstrap_se(gain, sizes, replicates, bootstrap_seed)
+            margin = gain_se
+            accepted = improvement > margin
+        else:
+            gain_se = float(math.sqrt(n / (n - 1) * np.sum((gain - improvement * sizes) ** 2)) / mass)
+            margin = max(self.config.epsilon, se) if rule == "standard_error" else self.config.epsilon
+            accepted = improvement > margin if rule == "standard_error" else improvement >= margin
         certified_step = float(self.config.epsilon - penalty) if certificate else None
         if accepted:
             self._accepted += 1
@@ -131,7 +162,8 @@ class AuditGate:
                 self._certified_gain += certified_step
         return Decision(bool(accepted), "improved_beyond_margin" if accepted else "insufficient_contrast_improvement",
                         before_mean, after_mean, improvement, se, gain_se, float(margin), n,
-                        pair_count, subset_hash, reuse, penalty, bool(certificate), certified_step)
+                        pair_count, subset_hash, reuse, penalty, bool(certificate), certified_step,
+                        rule, replicates, bootstrap_seed)
 
     def certificate_summary(self) -> dict[str, Any]:
         conditional = bool(self.config.require_certificate)

@@ -5,3 +5,4 @@ cpp/build/
 go/build/
 runs/
 .venv/
+.DS_Store
